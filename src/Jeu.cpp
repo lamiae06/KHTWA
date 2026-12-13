@@ -10,6 +10,443 @@
 #include <functional>
 #include "Joueur.h"
 #include <string>
+#include <optional>
+
+// ============================================================================
+// CLASSES DU JEU
+// Elles remplacent les anciennes structures declarees dans Jeu::lancer().
+// Les attributs sont prives : on demande a l'objet de faire le travail au lieu
+// de lire ou de modifier ses donnees depuis l'exterieur (aucun accesseur).
+// ============================================================================
+
+// DAW : petit "+100" qui monte
+class DawFlottant
+{
+public:
+    DawFlottant(sf::Vector2f position, float debut) : pos(position), t0(debut) {}
+
+    // L'animation dure 1,5 s
+    bool estTermine(float now) const { return progression(now) >= 1.f; }
+
+    // Donne a la fonction de dessin la position de depart et l'avancement (0 a 1)
+    template <class Dessin>
+    void animer(float now, Dessin&& dessin) const { dessin(pos, progression(now)); }
+
+private:
+    float progression(float now) const { return std::clamp((now - t0) / 1.5f, 0.f, 1.f); }
+
+    sf::Vector2f pos;
+    float t0;
+};
+
+// DAW : zone cliquable
+class DawZone
+{
+public:
+    DawZone() = default;
+    DawZone(int situation, int element, const sf::FloatRect& rectangle)
+        : sit(situation), elem(element), r(rectangle) {
+    }
+
+    bool contient(sf::Vector2f p) const { return r.contains(p); }
+    bool estCible(int situation, int element) const { return sit == situation && elem == element; }
+    bool estResolue(const bool* resolue) const { return resolue[sit]; }
+    bool estLampeEteinte(const bool* allumee) const { return sit == 2 && !allumee[elem]; }
+
+    // La zone cliquee devient la situation selectionnee
+    void selectionner(int& situation, int& element) const { situation = sit; element = elem; }
+
+    template <class Dessin>
+    void mettreEnEvidence(Dessin&& dessin) const { dessin(r); }
+
+    // Emplacements possibles du panneau d'action autour de l'objet
+    std::vector<sf::Vector2f> positionsPanneau(float w, float h) const
+    {
+        const float zx = r.position.x, zy = r.position.y, zw = r.size.x, zh = r.size.y;
+        const float cx = zx + zw / 2.f, cy = zy + zh / 2.f;
+        const float g = 12.f;
+        return {
+            { zx + zw + g, cy - h / 2.f },  { zx - g - w, cy - h / 2.f },
+            { cx - w / 2.f, zy - g - h },   { cx - w / 2.f, zy + zh + g },
+            { zx + zw + g, zy },            { zx - g - w, zy },
+            { zx + zw + g, zy + zh - h },   { zx - g - w, zy + zh - h },
+            { zx, zy - g - h },             { zx + zw - w, zy - g - h },
+            { zx, zy + zh + g },            { zx + zw - w, zy + zh + g } };
+    }
+
+    float distanceDuCentre(sf::Vector2f p) const
+    {
+        const float dx = p.x - (r.position.x + r.size.x / 2.f);
+        const float dy = p.y - (r.position.y + r.size.y / 2.f);
+        return std::sqrt(dx * dx + dy * dy);
+    }
+
+    float surfaceCouverte(const sf::FloatRect& autre) const { return aire(autre, r); }
+
+    static float aire(const sf::FloatRect& a, const sf::FloatRect& b)
+    {
+        const std::optional<sf::FloatRect> i = a.findIntersection(b);
+        return i ? i->size.x * i->size.y : 0.f;
+    }
+
+private:
+    int sit = -1;
+    int elem = 0;
+    sf::FloatRect r;
+};
+
+// DAW : panneau d'action (cadre + un bouton par action)
+class DawPanneau
+{
+public:
+    DawPanneau() = default;
+    DawPanneau(const sf::FloatRect& rectangle, const std::vector<int>& actions, float yBoutons)
+        : cadre(rectangle), slots(actions)
+    {
+        for (std::size_t i = 0; i < slots.size(); i++)
+            boutons.push_back(sf::FloatRect(
+                { cadre.position.x + 14.f, cadre.position.y + yBoutons + static_cast<float>(i) * 36.f },
+                { cadre.size.x - 28.f, 30.f }));
+    }
+
+    bool contient(sf::Vector2f p) const { return cadre.contains(p); }
+
+    // Action du bouton clique, ou -1
+    int actionAuPoint(sf::Vector2f p) const
+    {
+        for (std::size_t i = 0; i < boutons.size(); i++)
+            if (boutons[i].contains(p))
+                return slots[i];
+        return -1;
+    }
+
+    template <class Dessin>
+    void dessinerCadre(Dessin&& dessin) const
+    {
+        dessin(cadre.position.x, cadre.position.y, cadre.size.x, cadre.size.y);
+    }
+
+    template <class Dessin>
+    void dessinerBoutons(Dessin&& dessin) const
+    {
+        for (std::size_t i = 0; i < boutons.size(); i++)
+            dessin(i, boutons[i], slots[i]);
+    }
+
+private:
+    sf::FloatRect cadre;
+    std::vector<sf::FloatRect> boutons;
+    std::vector<int> slots;
+};
+
+// NQIYA : types d'objets (dessin) et destinations
+enum {
+    NQ_K_PAPIER = 0, NQ_K_EMBALLAGE, NQ_K_BOUTEILLE, NQ_K_VERRE, NQ_K_TASSE,
+    NQ_K_LIVRE, NQ_K_CAHIER, NQ_K_STYLO, NQ_K_REGLE, NQ_K_SURLIGNEUR,
+    NQ_K_TSHIRT, NQ_K_JEAN, NQ_K_PULL, NQ_K_CHAUSSETTE, NQ_K_CHEMISE, NQ_K_SHORT,
+    NQ_K_OREILLER, NQ_K_COUVERTURE, NQ_K_NB
+};
+enum {
+    NQ_D_OREILLER_A = 0, NQ_D_OREILLER_B, NQ_D_LIT, NQ_D_POUBELLE, NQ_D_PLATEAU,
+    NQ_D_ETAGERE, NQ_D_BAC, NQ_D_POT, NQ_D_ARMOIRE, NQ_D_PANIER, NQ_D_NB
+};
+
+// NQIYA : objet a ramasser et a ranger
+class NqObj
+{
+public:
+    NqObj(int type, int numeroMission, int sousGroupe, float px, float py, float pz,
+        float angle, bool estSale, int variationCouleur)
+        : kind(type), mission(numeroMission), groupe(sousGroupe), x(px), y(py), z(pz),
+        ang(angle), sale(estSale), variante(variationCouleur) {
+    }
+
+    bool estEnPlace() const { return etat == 0; }
+    bool estRange() const { return etat == 2; }
+    bool estRangeDans(int destination) const { return etat == 2 && dest == destination; }
+    bool estCouvertureSurLit() const { return kind == NQ_K_COUVERTURE && etat == 2; }
+    bool appartientA(int m) const { return mission == m; }
+    bool correspondA(int m, int g) const { return mission == m && (g < 0 || g == groupe); }
+
+    // Objet dessine a sa place (ni tenu, ni cache dans un meuble, ni la couverture du lit)
+    bool estVisibleSurScene() const
+    {
+        if (etat == 1) return false;
+        if (etat == 2 && (dest == NQ_D_POUBELLE || dest == NQ_D_ARMOIRE ||
+            dest == NQ_D_PANIER || dest == NQ_D_POT)) return false;
+        return !estCouvertureSurLit();
+    }
+
+    void prendre() { etat = 1; }
+
+    // Depot dans une destination ; "place" est nul s'il n'y a pas d'emplacement precis
+    void ranger(int destination, int emplacement, const sf::Vector3f* place)
+    {
+        etat = 2;
+        dest = destination;
+        slot = emplacement;
+        if (place)
+        {
+            x = place->x;
+            y = place->y;
+            z = place->z;
+            ang = 0.f;
+        }
+    }
+
+    void devenirMissionCourante(int& courante) const { courante = mission; }
+
+    // Ordre de dessin : de l'arriere vers l'avant
+    float profondeur() const { return x + y + z * 0.004f; }
+
+    template <class Projection>
+    sf::Vector2f positionEcran(Projection&& iso) const { return iso(x, y, z); }
+
+    // La zone cliquable est une ellipse ; a = position de l'objet a l'ecran
+    bool estSous(sf::Vector2f p, sf::Vector2f a) const
+    {
+        const float rx = HIT_RX[kind] * 1.12f, ry = HIT_RY[kind] * 1.12f;
+        const float dx = (p.x - a.x) / rx, dy = (p.y - (a.y - HIT_CY[kind])) / ry;
+        return dx * dx + dy * dy <= 1.f;
+    }
+
+    template <class Dessin>
+    void surligner(sf::Vector2f a, Dessin&& anneau) const
+    {
+        anneau(a.x, a.y - HIT_CY[kind], HIT_RX[kind] * 0.95f, HIT_RY[kind] * 0.95f);
+    }
+
+    template <class Dessin>
+    void dessinerEnPlace(sf::Vector2f a, Dessin&& dessin) const
+    {
+        dessin(kind, variante, sale, a, 1.f, ang, 1.f);
+    }
+
+    template <class Dessin>
+    void dessinerDansLaMain(sf::Vector2f a, float echelle, Dessin&& dessin) const
+    {
+        dessin(kind, variante, sale, a, echelle, 0.f, 1.f);
+    }
+
+    sf::String nom() const
+    {
+        static const wchar_t* const NOMS[NQ_K_NB] = {
+            L"Papier froiss\u00E9", L"Emballage", L"Bouteille", L"Verre", L"Tasse", L"Livre", L"Cahier",
+            L"Stylo", L"R\u00E8gle", L"Surligneur", L"T-shirt", L"Pantalon", L"Pull", L"Chaussette",
+            L"Chemise", L"Short", L"Oreiller", L"Couverture" };
+        sf::String n(NOMS[kind]);
+        if (mission == 3) n += sale ? sf::String(L" (sale)") : sf::String(L" (propre)");
+        return n;
+    }
+
+    // Ou deposer l'objet (phrase de guidage)
+    sf::String ouDeposer() const
+    {
+        switch (mission)
+        {
+        case 0: return sf::String(L"dans la poubelle");
+        case 1: return sf::String(L"sur le plateau");
+        case 2: return groupe == 0 ? sf::String(L"sur l'\u00E9tag\u00E8re")
+            : (groupe == 1 ? sf::String(L"dans le bac \u00E0 cahiers du bureau") : sf::String(L"dans le pot \u00E0 crayons"));
+        case 3: return sale ? sf::String(L"dans le panier \u00E0 linge") : sf::String(L"dans l'armoire");
+        default: return groupe == 0 ? sf::String(L"en haut du lit") : sf::String(L"sur le lit");
+        }
+    }
+
+    sf::String messageReussite() const
+    {
+        switch (kind)
+        {
+        case NQ_K_PAPIER: case NQ_K_EMBALLAGE: case NQ_K_BOUTEILLE: return L"Bien jou\u00E9 ! D\u00E9chet jet\u00E9 \u00E0 la poubelle.";
+        case NQ_K_VERRE: case NQ_K_TASSE: return L"Bien jou\u00E9 ! Pos\u00E9 sur le plateau.";
+        case NQ_K_LIVRE: return L"Livre rang\u00E9 sur l'\u00E9tag\u00E8re.";
+        case NQ_K_CAHIER: return L"Cahier rang\u00E9 dans le bac du bureau.";
+        case NQ_K_STYLO: case NQ_K_REGLE: case NQ_K_SURLIGNEUR: return L"Fourniture remise dans le pot \u00E0 crayons.";
+        case NQ_K_OREILLER: return L"Oreiller bien plac\u00E9 !";
+        case NQ_K_COUVERTURE: return L"Couverture replac\u00E9e : le lit est fait !";
+        default: return sale ? L"Linge sale dans le panier !" : L"V\u00EAtement propre rang\u00E9 dans l'armoire !";
+        }
+    }
+
+    // Couleurs de l'objet une fois range (panier, pot a crayons, poubelle)
+    sf::Color couleurDansPanier() const
+    {
+        return kind == NQ_K_CHAUSSETTE ? sf::Color(238, 236, 226) : (kind == NQ_K_CHEMISE ? sf::Color(226, 214, 176) : sf::Color(170, 150, 96));
+    }
+    sf::Color couleurDansPot() const
+    {
+        return kind == NQ_K_STYLO ? sf::Color(50, 90, 200) : (kind == NQ_K_REGLE ? sf::Color(240, 205, 90) : sf::Color(200, 232, 60));
+    }
+    sf::Color couleurDansPoubelle() const
+    {
+        return kind == NQ_K_PAPIER ? sf::Color(250, 250, 246) : (kind == NQ_K_EMBALLAGE ? sf::Color(214, 70, 60) : sf::Color(176, 222, 240));
+    }
+
+private:
+    // zone cliquable (ellipse) de chaque type d'objet : rayons ecran et hauteur du centre
+    static constexpr float HIT_RX[NQ_K_NB] = { 15, 18, 22, 11, 12, 22, 20, 18, 20, 14, 22, 20, 24, 16, 24, 20, 26, 28 };
+    static constexpr float HIT_RY[NQ_K_NB] = { 12, 12, 12, 16, 14, 14, 14, 9, 9, 9, 16, 17, 17, 14, 17, 14, 16, 18 };
+    static constexpr float HIT_CY[NQ_K_NB] = { 8, 6, 6, 12, 10, 6, 5, 4, 3, 4, 4, 4, 4, 4, 4, 4, 8, 6 };
+
+    int kind;         // dessin
+    int mission;      // 0..5
+    int groupe;       // sous-categorie (voir les destinations)
+    float x, y, z;    // position courante : tuiles, tuiles, hauteur en pixels
+    float ang;        // rotation d'origine (desordre), en radians
+    int etat = 0;     // 0 en place, 1 tenu par la main, 2 range
+    int dest = -1;    // destination ou il a ete range (-1 sinon)
+    int slot = -1;    // emplacement dans la destination
+    bool sale;        // vetement sale
+    int variante;     // variante de couleur
+};
+
+// NQIYA : zone de poussiere a frotter
+class NqZone
+{
+public:
+    NqZone(int numeroMission, int typeZone, float px, float py, float pz,
+        float rayonX, float rayonY, float progression, int germe)
+        : mission(numeroMission), type(typeZone), x(px), y(py), z(pz),
+        rx(rayonX), ry(rayonY), prog(progression), graine(germe) {
+    }
+
+    bool appartientA(int m) const { return mission == m; }
+    bool estNettoyee() const { return prog >= 1.f; }
+    void devenirMissionCourante(int& courante) const { courante = mission; }
+    void frotter(float quantite) { prog += quantite; }
+
+    // Bloque la progression a 100 % ; vrai quand la zone est propre
+    bool terminerSiPropre()
+    {
+        if (prog < 1.f) return false;
+        prog = 1.f;
+        return true;
+    }
+
+    template <class Projection, class Enveloppe>
+    std::vector<sf::Vector2f> polygone(Projection&& iso, Enveloppe&& hull) const
+    {
+        return hull({ iso(x - rx, y - ry, z), iso(x + rx, y - ry, z),
+            iso(x + rx, y + ry, z), iso(x - rx, y + ry, z) });
+    }
+
+    // Poussiere qui s'efface progressivement
+    template <class Projection, class Ellipse>
+    void dessiner(int typeVoulu, Projection&& iso, Ellipse&& ellipse) const
+    {
+        if (type != typeVoulu) return;
+        const float f = 1.f - prog;
+        if (f <= 0.f) return;
+        unsigned int g = static_cast<unsigned int>(graine) * 2654435761u;
+        auto al = [&]() -> float { g = g * 1664525u + 1013904223u; return static_cast<float>((g >> 8) & 0xFFFFu) / 65535.f; };
+        const int n = 6;
+        for (int i = 0; i < n; i++)
+        {
+            const float dx = (al() - 0.5f) * 2.f * rx * 0.85f, dy = (al() - 0.5f) * 2.f * ry * 0.85f;
+            const sf::Vector2f p = iso(x + dx, y + dy, z);
+            const float taille = (6.f + 8.f * al()) * (0.35f + 0.65f * f);
+            ellipse(p.x, p.y, taille, taille * 0.5f, sf::Color(176, 168, 152, static_cast<std::uint8_t>(static_cast<int>(165 * f))), 12);
+            ellipse(p.x, p.y - 0.5f, taille * 0.5f, taille * 0.25f, sf::Color(206, 200, 186, static_cast<std::uint8_t>(static_cast<int>(150 * f))), 10);
+        }
+    }
+
+private:
+    int mission;
+    int type;
+    float x, y, z, rx, ry;
+    float prog;
+    int graine;
+};
+
+// NQIYA : endroit ou l'on depose les objets
+class NqDest
+{
+public:
+    NqDest() = default;
+    NqDest(int numeroMission, int sousGroupe, int capacite,
+        const std::vector<sf::Vector2f>& polygone, const std::vector<sf::Vector3f>& places)
+        : mission(numeroMission), groupe(sousGroupe), cap(capacite), poly(polygone), slots(places) {
+    }
+
+    bool accepte(const NqObj& o) const { return o.correspondA(mission, groupe) && nb < cap; }
+    bool estPleinePour(const NqObj& o) const { return o.appartientA(mission) && nb >= cap; }
+
+    // Range l'objet et compte une place occupee
+    void recevoir(NqObj& o, int id)
+    {
+        const bool placePrecise = static_cast<std::size_t>(nb) < slots.size();
+        o.ranger(id, nb, placePrecise ? &slots[static_cast<std::size_t>(nb)] : nullptr);
+        nb++;
+    }
+
+    template <class Test>
+    bool contient(sf::Vector2f p, Test&& dansPoly) const { return dansPoly(p, poly); }
+
+    template <class Dessin>
+    void surligner(Dessin&& dessin) const { dessin(poly); }
+
+private:
+    int mission = 0;
+    int groupe = 0;
+    int cap = 0;
+    int nb = 0;
+    std::vector<sf::Vector2f> poly;     // hitbox ecran (convexe)
+    std::vector<sf::Vector3f> slots;    // emplacements (x, y, z)
+};
+
+// NQIYA : etincelle
+class NqPart
+{
+public:
+    NqPart(sf::Vector2f position, sf::Vector2f vitesse, float debut, float duree,
+        sf::Color couleur, float grandeur)
+        : pos(position), vit(vitesse), t0(debut), dur(duree), col(couleur), taille(grandeur) {
+    }
+
+    bool estExpiree(float now) const { return now - t0 > dur; }
+
+    template <class Dessin>
+    void dessiner(float now, Dessin&& dessin) const
+    {
+        const float t = now - t0;
+        if (t < 0.f || t > dur) return;
+        const float u = t / dur;
+        const sf::Vector2f c(pos.x + vit.x * t, pos.y + vit.y * t + 60.f * t * t);
+        const float r = taille * (1.f - 0.5f * u);
+        dessin(c, r, col, u);
+    }
+
+private:
+    sf::Vector2f pos, vit;
+    float t0;
+    float dur;
+    sf::Color col;
+    float taille;
+};
+
+// NQIYA : texte "+1" qui monte
+class NqFlot
+{
+public:
+    NqFlot(sf::Vector2f position, float debut, const sf::String& texte, sf::Color couleur)
+        : pos(position), t0(debut), txt(texte), col(couleur) {
+    }
+
+    bool estExpire(float now) const { return now - t0 > 1.1f; }
+
+    template <class Dessin>
+    void dessiner(float now, Dessin&& dessin) const
+    {
+        const float u = (now - t0) / 1.1f;
+        dessin(txt, pos.x, pos.y - 40.f * u, col, u);
+    }
+
+private:
+    sf::Vector2f pos;
+    float t0;
+    sf::String txt;
+    sf::Color col;
+};
 
 Jeu::Jeu()
 {
@@ -3031,11 +3468,7 @@ void Jeu::lancer()
     float dawMsgFin = 0.f;
     int dawMsgType = 0;                       // 1 = reussite (bleu), 2 = erreur (orange), 3 = alerte (rouge)
 
-    struct DawFlottant { sf::Vector2f pos; float t0; };   // petit "+100" qui monte
     std::vector<DawFlottant> dawFlottants;
-
-    struct DawZone { int sit; int elem; sf::FloatRect r; };                       // zone cliquable
-    struct DawPanneau { sf::FloatRect cadre; std::vector<sf::FloatRect> boutons; std::vector<int> slots; };
 
     // ---- Textes (accents en \u pour rester independants de l'encodage du fichier) ----
     const wchar_t* const dawNomObjet[DAW_NB] = {
@@ -3262,19 +3695,20 @@ void Jeu::lancer()
         {
             const std::vector<DawZone> z = dawZones(now);
             for (int i = 0; i < static_cast<int>(z.size()); i++)
-                if (z[static_cast<std::size_t>(i)].r.contains(p))
+                // MODIF : la zone teste elle-meme le point
+                if (z[static_cast<std::size_t>(i)].contient(p))
                     return i;
             return -1;
         };
 
-    // Rectangle de la zone actuellement selectionnee
-    auto dawRectSel = [&](float now) -> sf::FloatRect
+    // Zone actuellement selectionnee
+    auto dawZoneSel = [&](float now) -> DawZone
         {
             const std::vector<DawZone> z = dawZones(now);
             for (const DawZone& d : z)
-                if (d.sit == dawSel && d.elem == dawSelElem)
-                    return d.r;
-            return sf::FloatRect({ 0.f, 0.f }, { 0.f, 0.f });
+                if (d.estCible(dawSel, dawSelElem))
+                    return d;
+            return DawZone();   // aucune selection : zone vide
         };
 
     // Actions proposees pour la situation (le fer deja pose sur son support n'offre plus "Placer")
@@ -3294,33 +3728,17 @@ void Jeu::lancer()
     // et on garde celui qui cache le moins de dangers.
     auto dawPanneauLayout = [&](float now) -> DawPanneau
         {
-            DawPanneau p;
-            p.slots = dawChoix(dawSel);
+            const std::vector<int> slots = dawChoix(dawSel);
             const std::wstring desc = dawDescription[dawSel];
             const int lignes = 1 + static_cast<int>(std::count(desc.begin(), desc.end(), L'\n'));
             const float w = 280.f;
             const float yBoutons = 14.f + 22.f + 6.f + lignes * 17.f + 10.f;
-            const float h = yBoutons + static_cast<float>(p.slots.size()) * 36.f + 8.f;
+            const float h = yBoutons + static_cast<float>(slots.size()) * 36.f + 8.f;
 
-            const sf::FloatRect z = dawRectSel(now);
-            const float zx = z.position.x, zy = z.position.y, zw = z.size.x, zh = z.size.y;
-            const float cx = zx + zw / 2.f, cy = zy + zh / 2.f;
-            const float g = 12.f;
-
-            std::vector<sf::Vector2f> cand = {
-                { zx + zw + g, cy - h / 2.f },  { zx - g - w, cy - h / 2.f },
-                { cx - w / 2.f, zy - g - h },   { cx - w / 2.f, zy + zh + g },
-                { zx + zw + g, zy },            { zx - g - w, zy },
-                { zx + zw + g, zy + zh - h },   { zx - g - w, zy + zh - h },
-                { zx, zy - g - h },             { zx + zw - w, zy - g - h },
-                { zx, zy + zh + g },            { zx + zw - w, zy + zh + g } };
+            const DawZone z = dawZoneSel(now);
+            const std::vector<sf::Vector2f> cand = z.positionsPanneau(w, h);   // calcul fait par la zone
 
             const std::vector<DawZone> zones = dawZones(now);
-            auto aire = [](const sf::FloatRect& a, const sf::FloatRect& b) -> float
-                {
-                    const std::optional<sf::FloatRect> i = a.findIntersection(b);
-                    return i ? i->size.x * i->size.y : 0.f;
-                };
 
             float meilleur = 1e30f;
             sf::Vector2f pos = cand[0];
@@ -3331,10 +3749,9 @@ void Jeu::lancer()
                 const sf::FloatRect r(c, { w, h });
                 float pen = 0.f;
                 for (const DawZone& d : zones)
-                    pen += aire(r, d.r) * ((d.sit == dawSel && d.elem == dawSelElem) ? 6.f : (dawResolue[d.sit] ? 0.2f : 1.f));
-                pen += aire(r, sf::FloatRect({ 0.f, 606.f }, { 1000.f, 44.f })) * 0.5f;      // bandeau de message
-                const float dx = (c.x + w / 2.f) - cx, dy = (c.y + h / 2.f) - cy;
-                pen += std::sqrt(dx * dx + dy * dy) * 0.5f;                                    // plutot pres de l'objet
+                    pen += d.surfaceCouverte(r) * (d.estCible(dawSel, dawSelElem) ? 6.f : (d.estResolue(dawResolue) ? 0.2f : 1.f));
+                pen += DawZone::aire(r, sf::FloatRect({ 0.f, 606.f }, { 1000.f, 44.f })) * 0.5f;   // bandeau de message
+                pen += z.distanceDuCentre({ c.x + w / 2.f, c.y + h / 2.f }) * 0.5f;              // plutot pres de l'objet
                 if (pen < meilleur)
                 {
                     meilleur = pen;
@@ -3342,10 +3759,8 @@ void Jeu::lancer()
                 }
             }
 
-            p.cadre = sf::FloatRect(pos, { w, h });
-            for (std::size_t i = 0; i < p.slots.size(); i++)
-                p.boutons.push_back(sf::FloatRect({ pos.x + 14.f, pos.y + yBoutons + static_cast<float>(i) * 36.f }, { w - 28.f, 30.f }));
-            return p;
+            // le panneau cree lui-meme ses boutons
+            return DawPanneau(sf::FloatRect(pos, { w, h }), slots, yBoutons);
         };
 
     // ---- Messages et validation ----
@@ -3540,15 +3955,14 @@ void Jeu::lancer()
             if (dawSel >= 0)
             {
                 const DawPanneau pan = dawPanneauLayout(now);
-                for (std::size_t i = 0; i < pan.boutons.size(); i++)
+                // MODIF : le panneau retrouve lui-meme le bouton clique
+                const int slot = pan.actionAuPoint(p);
+                if (slot >= 0)
                 {
-                    if (pan.boutons[i].contains(p))
-                    {
-                        dawAction(dawSel, pan.slots[i]);
-                        return;
-                    }
+                    dawAction(dawSel, slot);
+                    return;
                 }
-                if (pan.cadre.contains(p))
+                if (pan.contient(p))
                     return;                       // clic dans le panneau, hors bouton : rien
             }
 
@@ -3558,21 +3972,21 @@ void Jeu::lancer()
             if (idx >= 0)
             {
                 const DawZone& z = zones[static_cast<std::size_t>(idx)];
-                if (dawResolue[z.sit])
+                if (z.estResolue(dawResolue))
                 {
                     dawAnnoncer(L"Cette situation est d\u00E9j\u00E0 r\u00E9solue.", 2);
                     dawSel = -1;
                 }
-                else if (z.sit == 2 && !dawLampeAllumee[z.elem])
+                else if (z.estLampeEteinte(dawLampeAllumee))
                 {
                     dawAnnoncer(L"Cette lampe est d\u00E9j\u00E0 \u00E9teinte.", 2);
                     dawSel = -1;
                 }
                 else
                 {
-                    dawSel = z.sit;
-                    dawSelElem = z.elem;
-                    dawAnnoncer(dawAlerte[z.sit], (z.sit == 5 || z.sit == 6) ? 3 : 2);
+                    // MODIF : la zone indique la nouvelle selection
+                    z.selectionner(dawSel, dawSelElem);
+                    dawAnnoncer(dawAlerte[dawSel], (dawSel == 5 || dawSel == 6) ? 3 : 2);
                 }
                 return;
             }
@@ -4458,40 +4872,44 @@ void Jeu::lancer()
             if (panneauOuvert)
                 pan = dawPanneauLayout(now);
 
-            if (!dawTermine && pointeur.y >= 64.f && !(panneauOuvert && pan.cadre.contains(pointeur)))
+            if (!dawTermine && pointeur.y >= 64.f && !(panneauOuvert && pan.contient(pointeur)))
             {
                 const std::vector<DawZone> zones = dawZones(now);
                 const int idx = dawZoneEn(pointeur, now);
                 if (idx >= 0)
                 {
                     const DawZone& z = zones[static_cast<std::size_t>(idx)];
-                    const bool actif = !dawResolue[z.sit] && !(z.sit == 2 && !dawLampeAllumee[z.elem]);
-                    const bool estSel = panneauOuvert && z.sit == dawSel && z.elem == dawSelElem;
+                    const bool actif = !z.estResolue(dawResolue) && !z.estLampeEteinte(dawLampeAllumee);
+                    const bool estSel = panneauOuvert && z.estCible(dawSel, dawSelElem);
                     if (actif && !estSel)
-                        dawCoins(z.r, sf::Color(255, 255, 255, 170), 2.f, 14.f);
+                        z.mettreEnEvidence([&](const sf::FloatRect& r)
+                            { dawCoins(r, sf::Color(255, 255, 255, 170), 2.f, 14.f); });
                 }
             }
 
             // ---- objet selectionne : coins dores qui pulsent ----
             if (panneauOuvert)
             {
-                const sf::FloatRect r = dawRectSel(now);
-                dawCoins(r, sf::Color(255, 196, 60, alpha(200.f + 55.f * std::sin(tps * 6.f))), 3.f, 26.f);
+                dawZoneSel(now).mettreEnEvidence([&](const sf::FloatRect& r)
+                    { dawCoins(r, sf::Color(255, 196, 60, alpha(200.f + 55.f * std::sin(tps * 6.f))), 3.f, 26.f); });
             }
 
             // ---- "+100" qui monte apres une validation ----
             for (std::size_t i = 0; i < dawFlottants.size();)
             {
-                const float p = dawProg(now, dawFlottants[i].t0, 1.5f);
-                if (p >= 1.f)
+                // MODIF : le "+100" gere sa propre animation
+                if (dawFlottants[i].estTermine(now))
                 {
                     dawFlottants.erase(dawFlottants.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;
                 }
-                const sf::Vector2f pos(dawFlottants[i].pos.x, dawFlottants[i].pos.y - 18.f - 34.f * dawEase(p));
-                const std::uint8_t aa = alpha(255.f * (1.f - p * p));
-                dawTexte(L"+100", 24, pos + sf::Vector2f(1.5f, 1.5f), sf::Color(20, 30, 60, aa), true, 1);
-                dawTexte(L"+100", 24, pos, sf::Color(255, 205, 70, aa), true, 1);
+                dawFlottants[i].animer(now, [&](sf::Vector2f depart, float p)
+                    {
+                        const sf::Vector2f pos(depart.x, depart.y - 18.f - 34.f * dawEase(p));
+                        const std::uint8_t aa = alpha(255.f * (1.f - p * p));
+                        dawTexte(L"+100", 24, pos + sf::Vector2f(1.5f, 1.5f), sf::Color(20, 30, 60, aa), true, 1);
+                        dawTexte(L"+100", 24, pos, sf::Color(255, 205, 70, aa), true, 1);
+                    });
                 i++;
             }
 
@@ -4528,48 +4946,50 @@ void Jeu::lancer()
             // ---- panneau d'action (uniquement les actions de l'objet choisi) ----
             if (panneauOuvert)
             {
-                const float x = pan.cadre.position.x, y = pan.cadre.position.y;
-                const float w = pan.cadre.size.x, h = pan.cadre.size.y;
-                qR(x + 4.f, y + 5.f, w, h, sf::Color(0, 0, 0, 80));
-                qR(x, y, w, h, sf::Color(18, 34, 66, 246));
-                qR(x, y, w, 2.f, sf::Color(240, 200, 90));
-                qR(x, y + h - 2.f, w, 2.f, sf::Color(240, 200, 90));
-                qR(x, y, 2.f, h, sf::Color(240, 200, 90));
-                qR(x + w - 2.f, y, 2.f, h, sf::Color(240, 200, 90));
-                qR(x, y, 6.f, h, sf::Color(255, 140, 40));
-                dawTexte(dawNomObjet[dawSel], 15, { x + 18.f, y + 12.f }, sf::Color(255, 215, 90), true, 0);
-
-                // description (lignes separees par \n)
-                {
-                    const std::wstring desc = dawDescription[dawSel];
-                    std::size_t debut = 0;
-                    int ligne = 0;
-                    while (debut <= desc.size())
+                // MODIF : le panneau fournit son cadre a la fonction de dessin
+                pan.dessinerCadre([&](float x, float y, float w, float h)
                     {
-                        std::size_t fin = desc.find(L'\n', debut);
-                        if (fin == std::wstring::npos)
-                            fin = desc.size();
-                        dawTexte(desc.substr(debut, fin - debut), 13, { x + 18.f, y + 42.f + ligne * 17.f },
-                            sf::Color(222, 230, 244), false, 0);
-                        ligne++;
-                        debut = fin + 1;
-                    }
-                }
+                        qR(x + 4.f, y + 5.f, w, h, sf::Color(0, 0, 0, 80));
+                        qR(x, y, w, h, sf::Color(18, 34, 66, 246));
+                        qR(x, y, w, 2.f, sf::Color(240, 200, 90));
+                        qR(x, y + h - 2.f, w, 2.f, sf::Color(240, 200, 90));
+                        qR(x, y, 2.f, h, sf::Color(240, 200, 90));
+                        qR(x + w - 2.f, y, 2.f, h, sf::Color(240, 200, 90));
+                        qR(x, y, 6.f, h, sf::Color(255, 140, 40));
+                        dawTexte(dawNomObjet[dawSel], 15, { x + 18.f, y + 12.f }, sf::Color(255, 215, 90), true, 0);
 
-                for (std::size_t i = 0; i < pan.boutons.size(); i++)
-                {
-                    const sf::FloatRect& b = pan.boutons[i];
-                    const bool survol = b.contains(pointeur);
-                    const sf::Color base = survol ? sf::Color(236, 140, 60) : sf::Color(52, 92, 170);
-                    qR(b.position.x + 2.f, b.position.y + 3.f, b.size.x, b.size.y, sf::Color(0, 0, 0, 70));
-                    qR(b.position.x, b.position.y, b.size.x, b.size.y, base);
-                    qR(b.position.x, b.position.y, b.size.x, 12.f, sf::Color(255, 255, 255, 36));
-                    qR(b.position.x, b.position.y, b.size.x, 1.5f, sf::Color(240, 200, 90, 200));
-                    qC(b.position.x + 16.f, b.position.y + 15.f, 9.f, sf::Color(18, 34, 66, 200));
-                    dawTexte(std::to_wstring(i + 1), 12, { b.position.x + 16.f, b.position.y + 14.f }, sf::Color(255, 215, 90), true, 1);
-                    dawTexte(dawLibelle[dawSel][pan.slots[i]], 14, { b.position.x + 32.f, b.position.y + 15.f },
-                        sf::Color::White, true, 3);
-                }
+                        // description (lignes separees par \n)
+                        {
+                            const std::wstring desc = dawDescription[dawSel];
+                            std::size_t debut = 0;
+                            int ligne = 0;
+                            while (debut <= desc.size())
+                            {
+                                std::size_t fin = desc.find(L'\n', debut);
+                                if (fin == std::wstring::npos)
+                                    fin = desc.size();
+                                dawTexte(desc.substr(debut, fin - debut), 13, { x + 18.f, y + 42.f + ligne * 17.f },
+                                    sf::Color(222, 230, 244), false, 0);
+                                ligne++;
+                                debut = fin + 1;
+                            }
+                        }
+                    });
+
+                // MODIF : le panneau parcourt lui-meme ses boutons
+                pan.dessinerBoutons([&](std::size_t i, const sf::FloatRect& b, int slot)
+                    {
+                        const bool survol = b.contains(pointeur);
+                        const sf::Color base = survol ? sf::Color(236, 140, 60) : sf::Color(52, 92, 170);
+                        qR(b.position.x + 2.f, b.position.y + 3.f, b.size.x, b.size.y, sf::Color(0, 0, 0, 70));
+                        qR(b.position.x, b.position.y, b.size.x, b.size.y, base);
+                        qR(b.position.x, b.position.y, b.size.x, 12.f, sf::Color(255, 255, 255, 36));
+                        qR(b.position.x, b.position.y, b.size.x, 1.5f, sf::Color(240, 200, 90, 200));
+                        qC(b.position.x + 16.f, b.position.y + 15.f, 9.f, sf::Color(18, 34, 66, 200));
+                        dawTexte(std::to_wstring(i + 1), 12, { b.position.x + 16.f, b.position.y + 14.f }, sf::Color(255, 215, 90), true, 1);
+                        dawTexte(dawLibelle[dawSel][slot], 14, { b.position.x + 32.f, b.position.y + 15.f },
+                            sf::Color::White, true, 3);
+                    });
             }
 
             // ---- HUD : DAW / PROTEGEONS NOTRE MAISON / SCORE / SITUATIONS / BARRE ----
@@ -4628,41 +5048,6 @@ void Jeu::lancer()
     const float NQ_PX = 500.f, NQ_PY = 112.f;   // point fixe du zoom
     const float NQ_DX = -12.f, NQ_DY = 0.f;     // decalage apres zoom
 
-    // Types d'objets (dessin) et destinations
-    enum {
-        NQ_K_PAPIER = 0, NQ_K_EMBALLAGE, NQ_K_BOUTEILLE, NQ_K_VERRE, NQ_K_TASSE,
-        NQ_K_LIVRE, NQ_K_CAHIER, NQ_K_STYLO, NQ_K_REGLE, NQ_K_SURLIGNEUR,
-        NQ_K_TSHIRT, NQ_K_JEAN, NQ_K_PULL, NQ_K_CHAUSSETTE, NQ_K_CHEMISE, NQ_K_SHORT,
-        NQ_K_OREILLER, NQ_K_COUVERTURE, NQ_K_NB
-    };
-    enum {
-        NQ_D_OREILLER_A = 0, NQ_D_OREILLER_B, NQ_D_LIT, NQ_D_POUBELLE, NQ_D_PLATEAU,
-        NQ_D_ETAGERE, NQ_D_BAC, NQ_D_POT, NQ_D_ARMOIRE, NQ_D_PANIER, NQ_D_NB
-    };
-
-    struct NqObj
-    {
-        int kind;         // dessin
-        int mission;      // 0..5
-        int groupe;       // sous-categorie (voir les destinations)
-        float x, y, z;    // position courante : tuiles, tuiles, hauteur en pixels
-        float ang;        // rotation d'origine (desordre), en radians
-        int etat;         // 0 en place, 1 tenu par la main, 2 range
-        int dest;         // destination ou il a ete range (-1 sinon)
-        int slot;         // emplacement dans la destination
-        bool sale;        // vetement sale
-        int variante;     // variante de couleur
-    };
-    struct NqZone { int mission; int type; float x, y, z, rx, ry; float prog; int graine; };
-    struct NqDest
-    {
-        int mission; int groupe; int cap; int nb;
-        std::vector<sf::Vector2f> poly;           // hitbox ecran (convexe)
-        std::vector<sf::Vector3f> slots;          // emplacements (x, y, z)
-    };
-    struct NqPart { sf::Vector2f pos, vit; float t0; float dur; sf::Color col; float taille; };
-    struct NqFlot { sf::Vector2f pos; float t0; sf::String txt; sf::Color col; };
-
     std::vector<NqObj> nqObjs;
     std::vector<NqZone> nqZones;
     std::vector<NqDest> nqDests;
@@ -4715,15 +5100,6 @@ void Jeu::lancer()
     const wchar_t* NQ_RESULTAT[NQ_NB_MISSIONS] = {
         L"D\u00E9chets jet\u00E9s \u00E0 la poubelle", L"Verres pos\u00E9s sur le plateau", L"Bureau rang\u00E9",
         L"V\u00EAtements tri\u00E9s : armoire et panier", L"Chambre a\u00E9r\u00E9e", L"Lit fait" };
-    const wchar_t* NQ_NOM_OBJET[NQ_K_NB] = {
-        L"Papier froiss\u00E9", L"Emballage", L"Bouteille", L"Verre", L"Tasse", L"Livre", L"Cahier",
-        L"Stylo", L"R\u00E8gle", L"Surligneur", L"T-shirt", L"Pantalon", L"Pull", L"Chaussette",
-        L"Chemise", L"Short", L"Oreiller", L"Couverture" };
-    // zone cliquable (ellipse) de chaque type d'objet : rayons ecran et hauteur du centre
-    const float NQ_HIT_RX[NQ_K_NB] = { 15, 18, 22, 11, 12, 22, 20, 18, 20, 14, 22, 20, 24, 16, 24, 20, 26, 28 };
-    const float NQ_HIT_RY[NQ_K_NB] = { 12, 12, 12, 16, 14, 14, 14, 9, 9, 9, 16, 17, 17, 14, 17, 14, 16, 18 };
-    const float NQ_HIT_CY[NQ_K_NB] = { 8, 6, 6, 12, 10, 6, 5, 4, 3, 4, 4, 4, 4, 4, 4, 4, 8, 6 };
-
     // ---------------- Couleurs et projection ----------------
     auto nqC = [](int r, int g, int b, int a = 255)
         {
@@ -5164,14 +5540,9 @@ void Jeu::lancer()
         };
 
     // Zone cliquable (ellipse) d'un objet, centre et rayons a l'ecran
-    auto nqPosObjet = [&](const NqObj& o) -> sf::Vector2f { return nqIso(o.x, o.y, o.z); };
-    auto nqSurObjet = [&](const NqObj& o, sf::Vector2f p) -> bool
-        {
-            const sf::Vector2f a = nqPosObjet(o);
-            const float rx = NQ_HIT_RX[o.kind] * 1.12f, ry = NQ_HIT_RY[o.kind] * 1.12f;
-            const float dx = (p.x - a.x) / rx, dy = (p.y - (a.y - NQ_HIT_CY[o.kind])) / ry;
-            return dx * dx + dy * dy <= 1.f;
-        };
+    // MODIF : l'objet calcule sa position et teste le clic
+    auto nqPosObjet = [&](const NqObj& o) -> sf::Vector2f { return o.positionEcran(nqIso); };
+    auto nqSurObjet = [&](const NqObj& o, sf::Vector2f p) -> bool { return o.estSous(p, nqPosObjet(o)); };
     // Objet pose sous la main (le plus proche de la camera si plusieurs se chevauchent)
     auto nqTrouver = [&](sf::Vector2f p) -> int
         {
@@ -5180,30 +5551,11 @@ void Jeu::lancer()
             for (int i = 0; i < static_cast<int>(nqObjs.size()); i++)
             {
                 const NqObj& o = nqObjs[static_cast<std::size_t>(i)];
-                if (o.etat != 0 || !nqSurObjet(o, p)) continue;
-                const float k = o.x + o.y + o.z * 0.004f;
+                if (!o.estEnPlace() || !nqSurObjet(o, p)) continue;
+                const float k = o.profondeur();
                 if (k > prof) { prof = k; meilleur = i; }
             }
             return meilleur;
-        };
-    auto nqNom = [&](const NqObj& o) -> sf::String
-        {
-            sf::String n(NQ_NOM_OBJET[o.kind]);
-            if (o.mission == 3) n += o.sale ? sf::String(L" (sale)") : sf::String(L" (propre)");
-            return n;
-        };
-    // Ou deposer l'objet (phrase de guidage)
-    auto nqOu = [&](const NqObj& o) -> sf::String
-        {
-            switch (o.mission)
-            {
-            case 0: return sf::String(L"dans la poubelle");
-            case 1: return sf::String(L"sur le plateau");
-            case 2: return o.groupe == 0 ? sf::String(L"sur l'\u00E9tag\u00E8re")
-                : (o.groupe == 1 ? sf::String(L"dans le bac \u00E0 cahiers du bureau") : sf::String(L"dans le pot \u00E0 crayons"));
-            case 3: return o.sale ? sf::String(L"dans le panier \u00E0 linge") : sf::String(L"dans l'armoire");
-            default: return o.groupe == 0 ? sf::String(L"en haut du lit") : sf::String(L"sur le lit");
-            }
         };
 
     // ========================================================================
@@ -5216,8 +5568,8 @@ void Jeu::lancer()
             auto obj = [&](int kind, int mission, int groupe, float x, float y, float z,
                 float ang, bool sale = false, int variante = 0)
                 {
-                    NqObj o{ kind, mission, groupe, x, y, z, ang, 0, -1, -1, sale, variante };
-                    nqObjs.push_back(o);
+                    // MODIF : construction par le constructeur de NqObj
+                    nqObjs.push_back(NqObj(kind, mission, groupe, x, y, z, ang, sale, variante));
                 };
             // Mission 1 : dechets au sol
             obj(NQ_K_PAPIER, 0, 0, 3.9f, 3.6f, 0.f, 0.4f, false, 0);
@@ -5257,9 +5609,8 @@ void Jeu::lancer()
             auto dest = [&](int id, int mission, int groupe, int cap, std::vector<sf::Vector2f> pts,
                 std::vector<sf::Vector3f> slots)
                 {
-                    NqDest& d = nqDests[static_cast<std::size_t>(id)];
-                    d.mission = mission; d.groupe = groupe; d.cap = cap; d.nb = 0;
-                    d.poly = nqHull(pts); d.slots = slots;
+                    // MODIF : construction par le constructeur de NqDest
+                    nqDests[static_cast<std::size_t>(id)] = NqDest(mission, groupe, cap, nqHull(pts), slots);
                 };
             auto pied = [&](float x0, float x1, float y0, float y1, float z0, float z1)
                 {
@@ -5296,8 +5647,8 @@ void Jeu::lancer()
     auto nqCompte = [&](int m) -> std::pair<int, int>
         {
             int d = 0, t = 0;
-            for (const NqObj& o : nqObjs) if (o.mission == m) { t++; if (o.etat == 2) d++; }
-            for (const NqZone& z : nqZones) if (z.mission == m) { t++; if (z.prog >= 1.f) d++; }
+            for (const NqObj& o : nqObjs) if (o.appartientA(m)) { t++; if (o.estRange()) d++; }
+            for (const NqZone& z : nqZones) if (z.appartientA(m)) { t++; if (z.estNettoyee()) d++; }
             if (m == 4) { t++; if (nqFenetreOuverte) d++; }
             return { d, t };
         };
@@ -5400,22 +5751,8 @@ void Jeu::lancer()
     auto nqDessinerSaletes = [&](int typeVoulu)
         {
             for (const NqZone& z : nqZones)
-            {
-                if (z.type != typeVoulu) continue;
-                const float f = 1.f - z.prog;
-                if (f <= 0.f) continue;
-                unsigned int g = static_cast<unsigned int>(z.graine) * 2654435761u;
-                auto al = [&]() -> float { g = g * 1664525u + 1013904223u; return static_cast<float>((g >> 8) & 0xFFFFu) / 65535.f; };
-                const int n = 6;
-                for (int i = 0; i < n; i++)
-                {
-                    const float dx = (al() - 0.5f) * 2.f * z.rx * 0.85f, dy = (al() - 0.5f) * 2.f * z.ry * 0.85f;
-                    const sf::Vector2f p = nqIso(z.x + dx, z.y + dy, z.z);
-                    const float taille = (6.f + 8.f * al()) * (0.35f + 0.65f * f);
-                    nqEll(p.x, p.y, taille, taille * 0.5f, nqC(176, 168, 152, static_cast<int>(165 * f)), 12);
-                    nqEll(p.x, p.y - 0.5f, taille * 0.5f, taille * 0.25f, nqC(206, 200, 186, static_cast<int>(150 * f)), 10);
-                }
-            }
+                // MODIF : chaque zone dessine sa poussiere
+                z.dessiner(typeVoulu, nqIso, nqEll);
         };
 
     // Murs : volumes + faces interieures degradees + frise zellige
@@ -5568,7 +5905,7 @@ void Jeu::lancer()
             // couverture placee sur le lit
             for (const NqObj& o : nqObjs)
             {
-                if (o.kind != NQ_K_COUVERTURE || o.etat != 2) continue;
+                if (!o.estCouvertureSurLit()) continue;
                 nqBoite(nqIso, 0.f, 2.25f, 1.9f, 4.28f, 14.f, 31.f, nqC(208, 110, 76), nqC(186, 92, 60), nqC(160, 74, 48));
                 nqPlanSol(0.f, 2.25f, 1.9f, 2.3f, 31.1f, nqC(236, 156, 118));
                 for (int i = 0; i < 3; i++)
@@ -5609,8 +5946,8 @@ void Jeu::lancer()
             const sf::Vector2f t = nqIso(3.5f, 1.9f, 38.f);
             for (const NqObj& o : nqObjs)
             {
-                if (o.etat != 2 || o.dest != NQ_D_PANIER) continue;
-                sf::Color c = o.kind == NQ_K_CHAUSSETTE ? nqC(238, 236, 226) : (o.kind == NQ_K_CHEMISE ? nqC(226, 214, 176) : nqC(170, 150, 96));
+                if (!o.estRangeDans(NQ_D_PANIER)) continue;
+                sf::Color c = o.couleurDansPanier();
                 nqEll(t.x - 9.f + 9.f * n, t.y - 2.f - (n % 2) * 3.f, 10.f, 6.f, c, 12);
                 nqEll(t.x - 9.f + 9.f * n, t.y - 3.f - (n % 2) * 3.f, 5.f, 2.5f, nqMul(c, 1.12f), 10);
                 n++;
@@ -5646,8 +5983,8 @@ void Jeu::lancer()
             int n = 0;
             for (const NqObj& o : nqObjs)
             {
-                if (o.etat != 2 || o.dest != NQ_D_POT) continue;
-                const sf::Color c = o.kind == NQ_K_STYLO ? nqC(50, 90, 200) : (o.kind == NQ_K_REGLE ? nqC(240, 205, 90) : nqC(200, 232, 60));
+                if (!o.estRangeDans(NQ_D_POT)) continue;
+                const sf::Color c = o.couleurDansPot();
                 nqLigne({ pt.x + (n - 1) * 3.f, pt.y + 2.f }, { pt.x + (n - 1) * 7.f, pt.y - 15.f - 2.f * n }, 2.6f, c);
                 nqEll(pt.x + (n - 1) * 7.f, pt.y - 16.f - 2.f * n, 2.2f, 2.2f, nqMul(c, 0.6f), 8);
                 n++;
@@ -5695,8 +6032,8 @@ void Jeu::lancer()
             int n = 0;
             for (const NqObj& o : nqObjs)
             {
-                if (o.etat != 2 || o.dest != NQ_D_POUBELLE) continue;
-                const sf::Color c = o.kind == NQ_K_PAPIER ? nqC(250, 250, 246) : (o.kind == NQ_K_EMBALLAGE ? nqC(214, 70, 60) : nqC(176, 222, 240));
+                if (!o.estRangeDans(NQ_D_POUBELLE)) continue;
+                const sf::Color c = o.couleurDansPoubelle();
                 const float px = t.x + ((n % 3) - 1) * 8.f, py = t.y - 1.f - (n / 3) * 4.f;
                 nqEll(px, py, 6.f, 4.f, c, 10);
                 nqEll(px - 1.f, py - 1.f, 3.f, 2.f, nqMul(c, 0.88f), 8);
@@ -5710,38 +6047,30 @@ void Jeu::lancer()
             std::vector<int> ordre;
             for (int i = 0; i < static_cast<int>(nqObjs.size()); i++)
             {
-                const NqObj& o = nqObjs[static_cast<std::size_t>(i)];
-                if (o.etat == 1) continue;
-                if (o.etat == 2 && (o.dest == NQ_D_POUBELLE || o.dest == NQ_D_ARMOIRE ||
-                    o.dest == NQ_D_PANIER || o.dest == NQ_D_POT)) continue;
-                if (o.etat == 2 && o.kind == NQ_K_COUVERTURE) continue;      // dessinee avec le lit
+                if (!nqObjs[static_cast<std::size_t>(i)].estVisibleSurScene()) continue;
                 ordre.push_back(i);
             }
             std::sort(ordre.begin(), ordre.end(), [&](int a, int b)
                 {
                     const NqObj& u = nqObjs[static_cast<std::size_t>(a)];
                     const NqObj& v = nqObjs[static_cast<std::size_t>(b)];
-                    return u.x + u.y + u.z * 0.004f < v.x + v.y + v.z * 0.004f;
+                    return u.profondeur() < v.profondeur();
                 });
             for (int i : ordre)
             {
                 const NqObj& o = nqObjs[static_cast<std::size_t>(i)];
-                nqDessinerObjet(o.kind, o.variante, o.sale, nqPosObjet(o), 1.f, o.ang, 1.f);
+                // MODIF : l'objet transmet son apparence a la fonction de dessin
+                o.dessinerEnPlace(nqPosObjet(o), nqDessinerObjet);
             }
         };
 
     auto nqPolyZone = [&](const NqZone& z) -> std::vector<sf::Vector2f>
         {
-            return nqHull({ nqIso(z.x - z.rx, z.y - z.ry, z.z), nqIso(z.x + z.rx, z.y - z.ry, z.z),
-                nqIso(z.x + z.rx, z.y + z.ry, z.z), nqIso(z.x - z.rx, z.y + z.ry, z.z) });
+            return z.polygone(nqIso, nqHull);
         };
     auto nqAccepte = [&](const NqObj& o, int id) -> bool
         {
-            const NqDest& d = nqDests[static_cast<std::size_t>(id)];
-            if (d.mission != o.mission) return false;
-            if (d.groupe >= 0 && d.groupe != o.groupe) return false;
-            if (d.nb >= d.cap) return false;
-            return true;
+            return nqDests[static_cast<std::size_t>(id)].accepte(o);
         };
 
     // Scene complete (fond, chambre, objets, surbrillances, voile de lumiere)
@@ -5783,14 +6112,14 @@ void Jeu::lancer()
                     {
                         const NqObj& o = nqObjs[static_cast<std::size_t>(h)];
                         const sf::Vector2f a = nqPosObjet(o);
-                        nqAnneau(a.x, a.y - NQ_HIT_CY[o.kind], NQ_HIT_RX[o.kind] * 0.95f, NQ_HIT_RY[o.kind] * 0.95f,
-                            2.6f, nqC(255, 226, 110, static_cast<int>(150 + 90 * pulse)));
+                        o.surligner(a, [&](float cx, float cy, float rx, float ry)
+                            { nqAnneau(cx, cy, rx, ry, 2.6f, nqC(255, 226, 110, static_cast<int>(150 + 90 * pulse))); });
                     }
                     else if (!nqFenetreOuverte && nqDansPoly(nqPointeurM, nqPolyFenetre))
                         nqContour(nqPolyFenetre, 3.f, nqC(255, 226, 110, static_cast<int>(150 + 90 * pulse)));
                     else
                         for (const NqZone& z : nqZones)
-                            if (z.prog < 1.f && nqDansPoly(nqPointeurM, nqPolyZone(z)))
+                            if (!z.estNettoyee() && nqDansPoly(nqPointeurM, nqPolyZone(z)))
                             {
                                 nqContour(nqPolyZone(z), 2.f, nqC(255, 240, 160, static_cast<int>(70 + 60 * pulse)));
                                 break;
@@ -5802,23 +6131,22 @@ void Jeu::lancer()
                     for (int id = 0; id < NQ_D_NB; id++)
                         if (nqAccepte(o, id))
                         {
-                            const NqDest& d = nqDests[static_cast<std::size_t>(id)];
-                            nqPoly(d.poly, nqC(255, 230, 120, 28));
-                            nqContour(d.poly, 2.6f, nqC(255, 226, 110, static_cast<int>(110 + 120 * pulse)));
+                            nqDests[static_cast<std::size_t>(id)].surligner([&](const std::vector<sf::Vector2f>& poly)
+                                {
+                                    nqPoly(poly, nqC(255, 230, 120, 28));
+                                    nqContour(poly, 2.6f, nqC(255, 226, 110, static_cast<int>(110 + 120 * pulse)));
+                                });
                         }
                 }
             }
             // etincelles de reussite
             for (const NqPart& p : nqParts)
-            {
-                const float t = now - p.t0;
-                if (t < 0.f || t > p.dur) continue;
-                const float u = t / p.dur;
-                const sf::Vector2f c(p.pos.x + p.vit.x * t, p.pos.y + p.vit.y * t + 60.f * t * t);
-                const float r = p.taille * (1.f - 0.5f * u);
-                nqQuad({ c.x, c.y - r }, { c.x + r, c.y }, { c.x, c.y + r }, { c.x - r, c.y },
-                    nqAlpha(p.col, 255.f * (1.f - u)));
-            }
+                // MODIF : chaque etincelle calcule sa trajectoire
+                p.dessiner(now, [&](sf::Vector2f c, float r, sf::Color col, float u)
+                    {
+                        nqQuad({ c.x, c.y - r }, { c.x + r, c.y }, { c.x, c.y + r }, { c.x - r, c.y },
+                            nqAlpha(col, 255.f * (1.f - u)));
+                    });
             // voile : air confine (sombre) tant que la fenetre est fermee, chaleur du soleil ensuite
             const std::vector<sf::Vector2f> sil = nqHull({ nqIso(-0.35f, -0.35f, NQ_HM), nqIso(8.f, -0.35f, NQ_HM),
                 nqIso(-0.35f, 8.f, NQ_HM), nqIso(8.f, 8.f, -14.f), nqIso(8.f, -0.35f, -14.f), nqIso(-0.35f, 8.f, -14.f) });
@@ -5845,11 +6173,11 @@ void Jeu::lancer()
             for (int i = 0; i < n; i++)
             {
                 const float a = 6.2831853f * nqAlea(), sp = 30.f + 70.f * nqAlea();
-                NqPart p;
-                p.pos = pos; p.vit = sf::Vector2f(std::cos(a) * sp, std::sin(a) * sp - 40.f);
-                p.t0 = now; p.dur = 0.5f + 0.5f * nqAlea(); p.taille = 3.f + 3.f * nqAlea();
-                p.col = (i % 3 == 0) ? nqC(255, 255, 255) : col;
-                nqParts.push_back(p);
+                // valeurs aleatoires tirees une par une pour garder le meme ordre qu'avant
+                const sf::Vector2f vit(std::cos(a) * sp, std::sin(a) * sp - 40.f);
+                const float dur = 0.5f + 0.5f * nqAlea();
+                const float taille = 3.f + 3.f * nqAlea();
+                nqParts.push_back(NqPart(pos, vit, now, dur, (i % 3 == 0) ? nqC(255, 255, 255) : col, taille));
             }
         };
     // Une action reussie : +1, etincelles, message ; la fin d'une mission affiche un conseil
@@ -5895,11 +6223,12 @@ void Jeu::lancer()
                 if (h >= 0)
                 {
                     NqObj& o = nqObjs[static_cast<std::size_t>(h)];
-                    o.etat = 1;
+                    // MODIF : l'objet change lui-meme d'etat
+                    o.prendre();
                     nqTenu = h;
-                    nqMissionCourante = o.mission;
+                    o.devenirMissionCourante(nqMissionCourante);
                     nqEtincelles(nqPosObjet(o), 4, nqC(255, 226, 110), now);
-                    nqMessage(sf::String(L"Tu tiens : ") + nqNom(o) + sf::String(L". D\u00E9pose-le ") + nqOu(o) + sf::String(L"."), 3, now);
+                    nqMessage(sf::String(L"Tu tiens : ") + o.nom() + sf::String(L". D\u00E9pose-le ") + o.ouDeposer() + sf::String(L"."), 3, now);
                     return;
                 }
                 if (!nqFenetreOuverte && nqDansPoly(p, nqPolyFenetre))
@@ -5914,50 +6243,28 @@ void Jeu::lancer()
             NqObj& o = nqObjs[static_cast<std::size_t>(nqTenu)];
             int cible = -1;
             for (int id = 0; id < NQ_D_NB; id++)
-                if (nqDansPoly(p, nqDests[static_cast<std::size_t>(id)].poly)) { cible = id; break; }
+                if (nqDests[static_cast<std::size_t>(id)].contient(p, nqDansPoly)) { cible = id; break; }
             if (cible < 0)
             {
-                nqMessage(sf::String(L"Pas ici ! D\u00E9pose-le ") + nqOu(o) + sf::String(L"."), 2, now);
+                nqMessage(sf::String(L"Pas ici ! D\u00E9pose-le ") + o.ouDeposer() + sf::String(L"."), 2, now);
                 return;
             }
             if (!nqAccepte(o, cible))
             {
-                sf::String refus = sf::String(L"Ce n'est pas le bon endroit. D\u00E9pose-le ") + nqOu(o) + sf::String(L".");
+                sf::String refus = sf::String(L"Ce n'est pas le bon endroit. D\u00E9pose-le ") + o.ouDeposer() + sf::String(L".");
                 const NqDest& d = nqDests[static_cast<std::size_t>(cible)];
-                if (cible == NQ_D_POUBELLE) refus = sf::String(L"\u00C7a ne se jette pas : d\u00E9pose-le ") + nqOu(o) + sf::String(L".");
-                else if (cible == NQ_D_ARMOIRE && o.mission == 3) refus = sf::String(L"Ce v\u00EAtement est sale : mets-le dans le panier \u00E0 linge.");
-                else if (cible == NQ_D_PANIER && o.mission == 3) refus = sf::String(L"Ce v\u00EAtement est propre : place-le dans l'armoire.");
+                if (cible == NQ_D_POUBELLE) refus = sf::String(L"\u00C7a ne se jette pas : d\u00E9pose-le ") + o.ouDeposer() + sf::String(L".");
+                else if (cible == NQ_D_ARMOIRE && o.appartientA(3)) refus = sf::String(L"Ce v\u00EAtement est sale : mets-le dans le panier \u00E0 linge.");
+                else if (cible == NQ_D_PANIER && o.appartientA(3)) refus = sf::String(L"Ce v\u00EAtement est propre : place-le dans l'armoire.");
                 else if (cible == NQ_D_PLATEAU) refus = sf::String(L"Le plateau est r\u00E9serv\u00E9 aux verres et aux tasses.");
-                else if (d.mission == o.mission && d.nb >= d.cap) refus = sf::String(L"Cet emplacement est d\u00E9j\u00E0 pris.");
+                else if (d.estPleinePour(o)) refus = sf::String(L"Cet emplacement est d\u00E9j\u00E0 pris.");
                 nqMessage(refus, 2, now);
                 return;
             }
-            NqDest& d = nqDests[static_cast<std::size_t>(cible)];
-            o.etat = 2;
-            o.dest = cible;
-            o.slot = d.nb;
-            if (static_cast<std::size_t>(d.nb) < d.slots.size())
-            {
-                o.x = d.slots[static_cast<std::size_t>(d.nb)].x;
-                o.y = d.slots[static_cast<std::size_t>(d.nb)].y;
-                o.z = d.slots[static_cast<std::size_t>(d.nb)].z;
-                o.ang = 0.f;
-            }
-            d.nb++;
+            nqDests[static_cast<std::size_t>(cible)].recevoir(o, cible);   // la destination range l'objet
             nqTenu = -1;
-            sf::String ok;
-            switch (o.kind)
-            {
-            case NQ_K_PAPIER: case NQ_K_EMBALLAGE: case NQ_K_BOUTEILLE: ok = L"Bien jou\u00E9 ! D\u00E9chet jet\u00E9 \u00E0 la poubelle."; break;
-            case NQ_K_VERRE: case NQ_K_TASSE: ok = L"Bien jou\u00E9 ! Pos\u00E9 sur le plateau."; break;
-            case NQ_K_LIVRE: ok = L"Livre rang\u00E9 sur l'\u00E9tag\u00E8re."; break;
-            case NQ_K_CAHIER: ok = L"Cahier rang\u00E9 dans le bac du bureau."; break;
-            case NQ_K_STYLO: case NQ_K_REGLE: case NQ_K_SURLIGNEUR: ok = L"Fourniture remise dans le pot \u00E0 crayons."; break;
-            case NQ_K_OREILLER: ok = L"Oreiller bien plac\u00E9 !"; break;
-            case NQ_K_COUVERTURE: ok = L"Couverture replac\u00E9e : le lit est fait !"; break;
-            default: ok = o.sale ? L"Linge sale dans le panier !" : L"V\u00EAtement propre rang\u00E9 dans l'armoire !"; break;
-            }
-            nqAction(o.mission, p, ok, now);
+            o.devenirMissionCourante(nqMissionCourante);
+            nqAction(nqMissionCourante, p, o.messageReussite(), now);
         };
 
     // Mise a jour : frottement (bouton maintenu + deplacement), particules, fin du stage
@@ -5968,9 +6275,9 @@ void Jeu::lancer()
             nqPointeurM = nqVersMonde(p);
             nqTemps = now;
             nqParts.erase(std::remove_if(nqParts.begin(), nqParts.end(),
-                [&](const NqPart& q) { return now - q.t0 > q.dur; }), nqParts.end());
+                [&](const NqPart& q) { return q.estExpiree(now); }), nqParts.end());
             nqFlots.erase(std::remove_if(nqFlots.begin(), nqFlots.end(),
-                [&](const NqFlot& f) { return now - f.t0 > 1.1f; }), nqFlots.end());
+                [&](const NqFlot& f) { return f.estExpire(now); }), nqFlots.end());
             if (stageTermine) return;
             if (nqToutFini)
             {
@@ -5985,16 +6292,16 @@ void Jeu::lancer()
                     dist = std::min(dist, 40.f);
                     for (NqZone& z : nqZones)
                     {
-                        if (z.prog >= 1.f || !nqDansPoly(nqPointeurM, nqPolyZone(z))) continue;
+                        if (z.estNettoyee() || !nqDansPoly(nqPointeurM, nqPolyZone(z))) continue;
                         const float div = 200.f;
-                        z.prog += dist / div;
+                        z.frotter(dist / div);
                         if (nqAlea() < 0.5f)
                             nqEtincelles(nqPointeurM, 1, nqC(255, 244, 190), now);
-                        if (z.prog >= 1.f)
+                        if (z.terminerSiPropre())
                         {
-                            z.prog = 1.f;
                             sf::String m = L"Poussi\u00E8re enlev\u00E9e du bureau !";
-                            nqAction(z.mission, nqPointeurM, m, now);
+                            z.devenirMissionCourante(nqMissionCourante);
+                            nqAction(nqMissionCourante, nqPointeurM, m, now);
                         }
                         break;
                     }
@@ -6090,7 +6397,7 @@ void Jeu::lancer()
             if (!nqToutFini && !stageTermine && nqTenu < 0)
             {
                 const int h = nqTrouver(nqPointeurM);
-                if (h >= 0) bulle = nqNom(nqObjs[static_cast<std::size_t>(h)]);
+                if (h >= 0) bulle = nqObjs[static_cast<std::size_t>(h)].nom();
                 else if (!nqFenetreOuverte && nqDansPoly(nqPointeurM, nqPolyFenetre)) bulle = sf::String(L"Ouvrir la fen\u00EAtre");
             }
             float bw = 0.f;
@@ -6136,8 +6443,8 @@ void Jeu::lancer()
             else if (nqTenu >= 0)
             {
                 const NqObj& o = nqObjs[static_cast<std::size_t>(nqTenu)];
-                l1 = sf::String(L"Tu tiens : ") + nqNom(o);
-                l2 = sf::String(L"Clique pour le d\u00E9poser ") + nqOu(o) + sf::String(L".");
+                l1 = sf::String(L"Tu tiens : ") + o.nom();
+                l2 = sf::String(L"Clique pour le d\u00E9poser ") + o.ouDeposer() + sf::String(L".");
             }
             else
             {
@@ -6158,10 +6465,9 @@ void Jeu::lancer()
                 nqTxt(bulle, 13, bx + 8.f, nqPointeur.y - 37.f, nqC(255, 255, 255));
             }
             for (const NqFlot& f : nqFlots)
-            {
-                const float u = (now - f.t0) / 1.1f;
-                nqTxt(f.txt, 22, f.pos.x, f.pos.y - 40.f * u, nqAlpha(f.col, 255.f * (1.f - u)), 1);
-            }
+                // MODIF : chaque "+1" calcule sa position
+                f.dessiner(now, [&](const sf::String& txt, float x, float y, sf::Color col, float u)
+                    { nqTxt(txt, 22, x, y, nqAlpha(col, 255.f * (1.f - u)), 1); });
         };
 
     auto nqDessinerVictoire = [&](float now, sf::Vector2f souris)
@@ -6231,7 +6537,7 @@ void Jeu::lancer()
             const NqObj& o = nqObjs[static_cast<std::size_t>(nqTenu)];
             nqCible = &nqMeshTenu;
             nqMeshTenu.clear();
-            nqDessinerObjet(o.kind, o.variante, o.sale, nqPointeur + sf::Vector2f(14.f, 46.f), 1.05f * NQ_ZOOM, 0.f, 1.f);
+            o.dessinerDansLaMain(nqPointeur + sf::Vector2f(14.f, 46.f), 1.05f * NQ_ZOOM, nqDessinerObjet);
             nqCible = &nqMesh;
             window.draw(nqMeshTenu);
         };
